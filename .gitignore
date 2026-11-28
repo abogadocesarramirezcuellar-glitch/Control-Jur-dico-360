@@ -1,0 +1,6 @@
+.env
+*.sqlite*
+*.pdf
+inventario*.json
+__pycache__/
+*.log
