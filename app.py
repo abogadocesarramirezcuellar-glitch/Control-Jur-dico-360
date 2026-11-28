@@ -3,10 +3,12 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 USER=os.getenv("CJ360_USER","admin")
-PASSWORD=os.environ["CJ360_PASSWORD"]
-TOKEN=os.environ["CJ360_SYNC_TOKEN"]
-if len(PASSWORD)<16 or len(TOKEN)<32 or PASSWORD==TOKEN:
-    raise SystemExit("Configure claves independientes: password >=16 y token >=32 caracteres")
+PASSWORD=os.getenv("CJ360_PASSWORD","")
+TOKEN=os.getenv("CJ360_SYNC_TOKEN","")
+READY=bool(USER and ":" not in USER and len(PASSWORD)>=16 and len(TOKEN)>=32 and PASSWORD!=TOKEN)
+if not READY:
+    print("CJ360: modo instalacion. Portal publico sin datos; API bloqueada hasta configurar credenciales independientes.",flush=True)
+SETUP_HTML="""<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Control Jurídico 360</title><style>body{font:16px system-ui;background:#f1f5f9;color:#19364d;margin:0}header{background:#19364d;color:white;padding:26px}main{max-width:850px;margin:36px auto;padding:25px;background:white;border-radius:12px}h1{margin:0}small{color:#52697b}</style><header><h1>Control Jurídico 360</h1>Portal de vigilancia judicial</header><main><h2>Servidor en funcionamiento</h2><p>El portal está en modo de instalación. La información judicial y la sincronización permanecen bloqueadas hasta completar la configuración privada de seguridad en Render.</p><h3>Estado</h3><p>Servidor web: operativo.</p><p>Acceso a expedientes: deshabilitado.</p><p>Sincronización: deshabilitada.</p><small>No se muestran datos de clientes ni cifras de prueba.</small></main></html>""".encode("utf-8")
 LIMIT=8*1024*1024
 LOCK=threading.Lock()
 STATE={"snapshot":None,"received":None}
@@ -28,20 +30,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         if challenge:self.send_header("WWW-Authenticate",'Basic realm="CJ360", charset="UTF-8"')
         self.end_headers()
-        self.wfile.write(body)
+        if self.command!="HEAD":self.wfile.write(body)
     def user_ok(self):
+        if not READY:return False
         expected="Basic "+base64.b64encode((USER+":"+PASSWORD).encode()).decode()
         return cmp(self.headers.get("Authorization",""),expected)
     def do_GET(self):
         path=urlsplit(self.path).path
-        if path=="/health":return self.reply(200,{"status":"ok"})
+        if path=="/health":return self.reply(200,{"status":"ok","mode":"active" if READY else "setup"})
+        if not READY:
+            if path=="/":return self.reply(200,SETUP_HTML,"text/html; charset=utf-8")
+            return self.reply(503,{"error":"Portal en instalacion; acceso privado deshabilitado"})
         if not self.user_ok():return self.reply(401,{"error":"Autenticacion requerida"},challenge=True)
         if path=="/":return self.reply(200,HTML,"text/html; charset=utf-8")
         if path=="/api/status":
             with LOCK:return self.reply(200,STATE)
         return self.reply(404,{"error":"No encontrado"})
+    def do_HEAD(self):
+        self.do_GET()
     def do_POST(self):
         if urlsplit(self.path).path!="/api/sync":return self.reply(404,{"error":"No encontrado"})
+        if not READY:return self.reply(503,{"error":"Sincronizacion deshabilitada hasta configurar seguridad"})
         if not cmp(self.headers.get("Authorization",""),"Bearer "+TOKEN):
             return self.reply(401,{"error":"No autorizado"})
         try:
