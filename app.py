@@ -35,8 +35,35 @@ def clean_snapshot(d):
         "runs":[{"at":str(r.get("at",""))[:80],"kind":str(r.get("kind",""))[:40],"data":{k:v for k,v in (r.get("data") or {}).items() if k in {"carpetas","documentos","leidos","omitidos","errores","programados","consultados","fallidos","no_intentados","nuevas","base_inicial"} and type(v) is int}} for r in d.get("runs",[]) if isinstance(r.get("data"),dict)]}
 def publish(raw, revision):
     snap=clean_snapshot(json.loads(raw))
+    snap["source"]="conector"
+    old=STATE["snapshot"]
+    if old and old["cases"] and not snap["cases"]:raise ValueError("Corte vacio no puede sustituir inventario")
     STATE.update(snapshot=snap,received=datetime.datetime.now(datetime.timezone.utc).isoformat(),revision=revision)
     return {"received":len(snap["cases"]),"revision":revision,"storage":"volatile"}
+
+def inventory_snapshot(d):
+    if not isinstance(d,dict) or not isinstance(d.get("procesos"),list):raise ValueError()
+    corte=d.get("corte")
+    if not isinstance(corte,str):raise ValueError()
+    dt=datetime.datetime.fromisoformat(corte)
+    if dt.tzinfo is None:raise ValueError()
+    data={}
+    for key,source in (("carpetas","carpetas_revisadas"),("documentos","documentos_identificados"),("errores","errores_recorrido"),("omitidos","entradas_omitidas")):
+        v=d.get(source)
+        if type(v) is int and v>=0:data[key]=v
+    seen=set()
+    cases=[]
+    excluded=0
+    for item in d["procesos"]:
+        rad=item.get("radicado") if isinstance(item,dict) else None
+        if not isinstance(rad,str) or not re.fullmatch(r"[0-9]{23}",rad) or not 1900<=int(rad[12:16])<=datetime.datetime.now(datetime.timezone.utc).year or rad in seen:
+            excluded+=1
+            continue
+        seen.add(rad)
+        cases.append({"rad":rad,"status":"Pendiente de verificacion judicial"})
+    if not cases:raise ValueError("Sin radicados candidatos")
+    return {"corte":corte,"source":"inventario_importado","cases":cases,"actuaciones":[],"terms":[],"runs":[{"at":corte,"kind":"inventario","data":data}]},excluded
+
 
 HTML=Path(__file__).with_name("index.html").read_bytes()
 def cmp(a,b):
@@ -80,16 +107,28 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
     def do_POST(self):
         path=urlsplit(self.path).path
-        if path not in ("/api/sync","/api/sync/block","/api/sync/commit"):return self.reply(404,{"error":"No encontrado"})
+        if path not in ("/api/sync","/api/sync/block","/api/sync/commit","/api/import-inventory"):return self.reply(404,{"error":"No encontrado"})
         if not READY:return self.reply(503,{"error":"Sincronizacion deshabilitada hasta configurar seguridad"})
-        if not cmp(self.headers.get("Authorization",""),"Bearer "+TOKEN):return self.reply(401,{"error":"No autorizado"})
+        if path=="/api/import-inventory":
+            if not self.user_ok():return self.reply(401,{"error":"Autenticacion requerida"},challenge=True)
+            if self.headers.get("Origin")!="https://control-jur-dico-360.onrender.com" or self.headers.get("X-CJ360-Import")!="1" or self.headers.get("Content-Type","").split(";")[0]!="application/json":
+                return self.reply(403,{"error":"Importacion solo desde el portal autenticado"})
+        elif not cmp(self.headers.get("Authorization",""),"Bearer "+TOKEN):return self.reply(401,{"error":"No autorizado"})
         try:
             n=int(self.headers.get("Content-Length","0"))
-            max_body=LIMIT if path=="/api/sync" else 400000
+            max_body=LIMIT if path in ("/api/sync","/api/import-inventory") else 400000
             if not 0<n<=max_body:return self.reply(413,{"error":"Tamano no permitido"})
             self.connection.settimeout(30)
             raw=self.rfile.read(n)
             if len(raw)!=n:raise ValueError()
+            if path=="/api/import-inventory":
+                snap,excluded=inventory_snapshot(json.loads(raw))
+                with LOCK:
+                    if STATE["snapshot"] is not None and STATE["snapshot"]["cases"]:
+                        return self.reply(409,{"error":"Ya existe un corte con expedientes; no se reemplaza por inventario preliminar"})
+                    STATE.update(snapshot=snap,received=datetime.datetime.now(datetime.timezone.utc).isoformat(),revision=hashlib.sha256(raw).hexdigest())
+                    result={"received":len(snap["cases"]),"excluded":excluded,"source":"inventario_importado"}
+                return self.reply(200,result)
             if path=="/api/sync":
                 with LOCK:result=publish(raw,hashlib.sha256(raw).hexdigest())
                 return self.reply(200,result)
